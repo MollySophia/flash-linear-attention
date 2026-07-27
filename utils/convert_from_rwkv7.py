@@ -4,6 +4,7 @@
 import argparse
 import os
 import re
+from collections import OrderedDict
 
 import torch
 from transformers import AutoModelForCausalLM
@@ -17,7 +18,7 @@ def convert(
     output: str,
     precision: str = 'float32',
 ):
-    weights = torch.load(rwkv7, weights_only=True, map_location='cpu')
+    weights = torch.load(rwkv7, weights_only=True, map_location='cuda')
     config = RWKV7Config()
     config.vocab_size = weights['emb.weight'].shape[0]  # 50304
     config.hidden_size = weights['blocks.0.ffn.key.weight'].shape[1]  # 768
@@ -45,8 +46,11 @@ def convert(
     if precision in ['fp64', 'double', 'float64']:
         precision = 'float64'
         dtype = torch.float64
+    if precision in ['fp32', 'float32']:
+        precision = 'float32'
+        dtype = torch.float32
 
-    config.torch_dtype = precision
+    # config.torch_dtype = precision
     print(f"Creating model with config:\n{config}")
     model = AutoModelForCausalLM.from_config(config).to(dtype=dtype)
 
@@ -136,9 +140,18 @@ def convert(
         if n not in possible_absent_weights:
             raise KeyError(n)
 
+    # Some local transformers builds expect `_tied_weights_keys` to behave like a
+    # mapping during `save_pretrained()`, while FLA model classes define it as a
+    # simple list of names. Normalize it just before saving so safetensors export
+    # works without touching the actual parameter mapping above.
+    for submodule in model.modules():
+        tied = getattr(submodule, '_tied_weights_keys', None)
+        if isinstance(tied, (list, tuple)):
+            submodule._tied_weights_keys = OrderedDict((name, None) for name in tied)
+
     os.makedirs(output, exist_ok=True)
 
-    model.save_pretrained(output, max_shard_size="1000GB")
+    model.save_pretrained(output, max_shard_size="1000GB", safe_serialization=True)
 
 
 if __name__ == '__main__':
